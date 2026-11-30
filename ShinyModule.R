@@ -1,10 +1,8 @@
 library("shiny")
 library("move2")
 library("sf")
-library("leaflet")
 library("shinyBS")
-library("webshot2")
-library(segclust2d)
+library("segclust2d")
 
 # to display messages to the user in the log file of the App in MoveApps
 # one can use the function from the src/common/logger.R file:
@@ -21,6 +19,11 @@ MIN_SEG_DAYS <- 7
 
 # maximum number of segments per year of track, as Kmax = 12 for one year in the book
 KMAX_PER_YEAR <- 12
+
+# FPT plot: a gap between two locations is drawn in red if it is longer than GAP_FACTOR times the
+# median sampling interval of the track and longer than GAP_MIN_DAYS (e.g. hourly data: gaps over 1 day)
+GAP_FACTOR <- 10
+GAP_MIN_DAYS <- 1
 
 ## helper functions ##
 
@@ -117,20 +120,6 @@ findCandidates <- function(vars) {
   list(table = tab, peak = peak, atEdge = atEdge, noVar = FALSE)
 }
 
-### Helper 5
-# add base maps and the layer control; osm = FALSE for the map saved as HTML,
-# because OpenStreetMap blocks tiles requested from a file opened from disk
-addBaseMaps <- function(map, overlayGroups = NULL, osm = TRUE) {
-  map <- map %>%
-    addProviderTiles("Esri.WorldTopoMap", group = "TopoMap") %>%
-    addProviderTiles("Esri.WorldImagery", group = "Aerial")
-  if (osm) map <- addProviderTiles(map, "OpenStreetMap", group = "OpenStreetMap")
-  addLayersControl(map,
-                   baseGroups = c("TopoMap", "Aerial", if (osm) "OpenStreetMap"),
-                   overlayGroups = overlayGroups,
-                   options = layersControlOptions(collapsed = FALSE))
-}
-
 ### Helper 6
 # TRUE if the current plot device is large enough for the margins set with par(mar);
 # the browser can report a very small plot size for a moment, e.g. while the window
@@ -172,7 +161,8 @@ segmentTrack <- function(fptv, tms) {
   ord <- keep[order(tms[keep])]
   dt <- median(as.numeric(diff(tms[ord]), units = "secs"))
   if (!isTRUE(is.finite(dt) && dt > 0)) return(list(problem = "no sampling interval"))
-  lmin <- max(2, round(MIN_SEG_DAYS * 86400 / dt))
+  # segclust2d refuses lmin < 5: at least 5 locations are needed to estimate the variance of a segment
+  lmin <- max(5, round(MIN_SEG_DAYS * 86400 / dt))
   years <- as.numeric(difftime(max(tms[ord]), min(tms[ord]), units = "days")) / 365.25
   Kmax <- min(KMAX_PER_YEAR * max(1, ceiling(years)), floor(length(ord) / lmin))
   if (Kmax < 2) return(list(problem = "shorter than two weeks of first passage times"))
@@ -190,25 +180,91 @@ segmentTrack <- function(fptv, tms) {
 }
 
 ### Helper 10
-# colours of the tracks (FPT plot and map of all tracks)
+# colours of the tracks (FPT plot of all tracks) and of the segments (segment maps)
 trackColours <- function(n) grDevices::hcl.colors(max(n, 2), "Dynamic")[seq_len(n)]
+segColours <- function(n) grDevices::hcl.colors(max(n, 2), "Dark 3")[seq_len(n)]
 
 ### Helper 11
-# one map per segment, as in "Segmenting first passage time" of the book: the whole track in grey,
-# the segment in black, on the land of Natural Earth; all maps with the same extent
+# Segment maps, as in "Segmenting first passage time" of the book: one map per segment on the land of
+# Natural Earth, all maps with the same extent. Longitude/latitude (co) would be stretched east-west away
+# from the equator with asp = 1, so the tracks and the land are projected to an azimuthal equidistant
+# projection centred on the data (as for the FPT); the land is cut to the area of the data first, so that
+# it can be projected without distortions.
+# segMapBase(): projection, projected locations of the data shown and projected land
+segMapBase <- function(ll, land) {
+  aeqd <- sprintf("+proj=aeqd +lat_0=%.6f +lon_0=%.6f +units=m", mean(ll[, 2]), mean(ll[, 1]))
+  toAeqd <- function(m) sf::sf_project(from = "EPSG:4326", to = aeqd, pts = m)
+  landP <- NULL
+  if (!is.null(land)) {
+    pad <- pmax(2, 0.5 * c(diff(range(ll[, 1])), diff(range(ll[, 2]))))   # degrees around the data
+    bb <- sf::st_bbox(c(xmin = max(-180, min(ll[, 1]) - pad[1]), ymin = max(-90, min(ll[, 2]) - pad[2]),
+                        xmax = min(180, max(ll[, 1]) + pad[1]), ymax = min(90, max(ll[, 2]) + pad[2])),
+                      crs = sf::st_crs(4326))
+    s2 <- suppressMessages(sf::sf_use_s2(FALSE))   # cut on the plane, as the box is in degrees
+    on.exit(suppressMessages(sf::sf_use_s2(s2)), add = TRUE)
+    landP <- tryCatch(suppressMessages(suppressWarnings(
+      sf::st_transform(sf::st_crop(sf::st_geometry(land), bb), aeqd))), error = function(e) NULL)
+  }
+  list(toAeqd = toAeqd, landP = landP)
+}
+
+# one empty map: sea light blue, land light green, extent of xyExtent
+segMapPanel <- function(xyExtent, landP) {
+  plot(xyExtent, type = "n", asp = 1, axes = FALSE, xlab = NA, ylab = NA)
+  usr <- par("usr")
+  rect(usr[1], usr[3], usr[2], usr[4], col = "#d4e8f5", border = NA)   # sea
+  # land with thin, light borders, so that they are not mixed up with the tracks
+  if (!is.null(landP)) plot(landP, col = "#eef3dc", border = "#d3d8c4", lwd = 0.3, add = TRUE)
+  box(col = "black")
+}
+
+# one track: one map per segment; the whole track as a thin black line, the segment in its own colour, with a point at
+# its start and end, so that a segment at one place is visible as well
 drawSegMaps <- function(s, trackRows, co, tms, land) {
+  mb <- segMapBase(co[trackRows, , drop = FALSE], land)
+  xyAll <- mb$toAeqd(co[trackRows, , drop = FALSE])
+  cols <- segColours(s$nseg)
   k <- s$nseg
   nc <- min(k, 3)
   par(mfrow = c(ceiling(k / nc), nc), mar = c(1, 0.5, 2.5, 0.5))
-  xyAll <- co[trackRows, , drop = FALSE]
   for (i in seq_len(k)) {
-    plot(xyAll, type = "n", asp = 1, axes = FALSE, xlab = NA, ylab = NA)
-    if (!is.null(land)) plot(sf::st_geometry(land), col = "grey92", border = "grey75", lwd = 0.5, add = TRUE)
-    lines(xyAll, col = "grey60")
+    segMapPanel(xyAll, mb$landP)
+    lines(xyAll, col = "black", lwd = 0.8)   # whole track: thin black line
     r <- s$rows[s$begin[i]:s$end[i]]
-    lines(co[r, , drop = FALSE], col = "black", lwd = 2)
-    title(paste(format(min(tms[r]), "%d %b %Y", tz = "UTC"), "-", format(max(tms[r]), "%d %b %Y", tz = "UTC")),
-          cex.main = 1.2)
+    xy <- mb$toAeqd(co[r, , drop = FALSE])
+    lines(xy, col = cols[i], lwd = 2.5)
+    points(xy[c(1, nrow(xy)), , drop = FALSE], pch = 21, bg = cols[i], col = "black", cex = 1.6)
+    title(paste0("Segment ", i, " of ", k, ": ", format(min(tms[r]), "%d %b %Y", tz = "UTC"), " - ",
+                 format(max(tms[r]), "%d %b %Y", tz = "UTC")), col.main = cols[i], cex.main = 1.3)
+  }
+}
+
+# all tracks as one data set: one map per segment (a period of the whole data set), in the colour of the
+# segment as for one track; the locations of the segment are drawn track by track (trackOf = track of
+# every row), so that no line joins two animals; all tracks as thin black lines in the background (as the
+# whole track for one track)
+drawSegMapsAll <- function(s, trackOf, co, tms, land) {
+  allRows <- s$rows
+  mb <- segMapBase(co[allRows, , drop = FALSE], land)
+  xyExtent <- mb$toAeqd(co[allRows, , drop = FALSE])
+  # all tracks, each in time order, projected once
+  xyTracks <- lapply(split(allRows, trackOf[allRows]), function(rr) mb$toAeqd(co[rr[order(tms[rr])], , drop = FALSE]))
+  cols <- segColours(s$nseg)
+  k <- s$nseg
+  nc <- min(k, 3)
+  par(mfrow = c(ceiling(k / nc), nc), mar = c(1, 0.5, 2.5, 0.5))
+  for (i in seq_len(k)) {
+    segMapPanel(xyExtent, mb$landP)
+    for (xyT in xyTracks) lines(xyT, col = "black", lwd = 0.8)   # all tracks: thin black lines
+    r <- s$rows[s$begin[i]:s$end[i]]
+    for (rr in split(r, trackOf[r])) {
+      rr <- rr[order(tms[rr])]
+      xy <- mb$toAeqd(co[rr, , drop = FALSE])
+      lines(xy, col = cols[i], lwd = 2.5)
+      points(xy[c(1, nrow(xy)), , drop = FALSE], pch = 21, bg = cols[i], col = "black", cex = 1.6)
+    }
+    title(paste0("Segment ", i, " of ", k, ": ", format(min(tms[r]), "%d %b %Y", tz = "UTC"), " - ",
+                 format(max(tms[r]), "%d %b %Y", tz = "UTC")), col.main = cols[i], cex.main = 1.3)
   }
 }
 
@@ -230,7 +286,7 @@ shinyModuleUserInterface <- function(id, label) {
         # radius in use, candidate radii of the curve shown (one can be ticked), radius box if there is no peak
         uiOutput(ns("radius_ui")),
         actionButton(ns("use_radius"), "Use this radius", class = "btn-primary btn-block"),
-        bsTooltip(id = ns("use_radius"), title = "Calculates the first passage times of all tracks with the ticked radius and divides them into segments.", placement = "bottom", trigger = "hover", options = list(container = "body")),
+        bsTooltip(id = ns("use_radius"), title = "Uses the ticked radius for the selection in the table (this track, or all tracks) and segments it again.", placement = "bottom", trigger = "hover", options = list(container = "body")),
         uiOutput(ns("radius_msg")),
         hr(),
         h4("Add columns to the return data"),
@@ -239,8 +295,7 @@ shinyModuleUserInterface <- function(id, label) {
         checkboxInput(ns("add_fpt_segment"), "fpt_segment (segment number)", value = FALSE),
         hr(),
         h4("Download"),
-        downloadButton(ns("saveMap"), "Map (HTML)", class = "btn-sm"),
-        downloadButton(ns("saveMapPng"), "Map (PNG)", class = "btn-sm"),
+        downloadButton(ns("saveFptPlot"), "FPT plot (PNG)", class = "btn-sm"),
         downloadButton(ns("saveSegMaps"), "Segment maps (PNG)", class = "btn-sm"),
         downloadButton(ns("saveCsv"), "FPT values (CSV)", class = "btn-sm"),
         downloadButton(ns("saveSummary"), "Track summary (CSV)", class = "btn-sm"),
@@ -254,10 +309,11 @@ shinyModuleUserInterface <- function(id, label) {
         tabsetPanel(id = ns("main_tabs"), selected = "Choose radius",
           tabPanel("Choose radius", shinycssloaders::withSpinner(plotOutput(ns("vlf_plot"), height = "60vh"))),
           tabPanel("FPT plot", shinycssloaders::withSpinner(plotOutput(ns("fpt"), height = "60vh"))),
-          tabPanel("Map", shinycssloaders::withSpinner(leafletOutput(ns("leafmap"), height = "60vh"))),
           tabPanel("Segments",
+                   uiOutput(ns("seg_maps_title")),    # name of the track above the maps
                    shinycssloaders::withSpinner(imageOutput(ns("seg_maps"), height = "auto")),
                    uiOutput(ns("seg_criterion")),
+                   uiOutput(ns("seg_table_title")),   # name of the track above the table
                    DT::dataTableOutput(ns("seg_table")))
         )
       )
@@ -268,6 +324,10 @@ shinyModuleUserInterface <- function(id, label) {
 # The parameter "data" is reserved for the data object passed on from the previous app
 shinyModule <- function(input, output, session, data) {
   ns <- session$ns
+
+  # the candidate radii and the radius box depend on the data and the selection: they are not saved and
+  # restored with the other inputs (a restored old value would untick the radius in use at start)
+  setBookmarkExclude(c("cand_radius", "radius_entered"))
 
   # longitude/latitude working copy;
   # keep the original workflow data and CRS unchanged
@@ -286,17 +346,26 @@ shinyModule <- function(input, output, session, data) {
   if (any(nonempty)) co[nonempty, ] <- sf::st_coordinates(data_ll[nonempty, ])[, 1:2]
 
   # land of Natural Earth for the segment maps, as in the book
-  land <- tryCatch(rnaturalearth::ne_countries(scale = "medium", returnclass = "sf"),
+  # (made valid once here, so that it can be cut to the area of each track in drawSegMaps)
+  loadLand <- function() {
+    s2 <- suppressMessages(sf::sf_use_s2(FALSE))
+    on.exit(suppressMessages(sf::sf_use_s2(s2)))
+    suppressWarnings(sf::st_make_valid(rnaturalearth::ne_countries(scale = "medium", returnclass = "sf")))
+  }
+  land <- tryCatch(loadLand(),
                    error = function(e) {
                      logger.warn(paste("The land for the segment maps could not be loaded:", conditionMessage(e)))
                      NULL
                    })
 
-  base <- reactiveVal(NULL)        # FPT of all tracks for all RADII and the variance curves
-  radiusUse <- reactiveVal(NULL)   # radius in use for all tracks: list(value, idx, text)
+  base <- reactiveVal(NULL)          # FPT of all tracks for all RADII and the variance curves
+  # radius of "All tracks" and of each track: a list with element 1 = all tracks (the data set as one unit)
+  # and element j + 1 = track j; each list(value, idx, text), or NULL if there is no radius yet;
+  # idx = position in RADII, NA for a radius entered by the user
+  radii <- reactiveVal(NULL)
   radiusMsg <- reactiveVal(NULL)
 
-  ## at App start: FPT of all tracks for all radii, variance curves, and the peak of all tracks as radius ##
+  ## at App start: FPT of all tracks for all radii, variance curves, and the peaks as radius ##
   observeEvent(TRUE, {
     trackRows <- split(seq_len(nrow(data)), mt_track_id(data), drop = TRUE)
     tms <- mt_time(data)
@@ -335,14 +404,31 @@ shinyModule <- function(input, output, session, data) {
               curves = lapply(trackRows, function(r) logVar(fptAll[r, , drop = FALSE])))
     base(b)
 
-    cand <- findCandidates(b$curveAll)
-    if (!is.na(cand$peak) && !cand$atEdge) {
-      radiusUse(list(value = RADII[cand$peak], idx = cand$peak,
-                     text = paste0(fmtRadius(RADII[cand$peak]), " (Peak, all tracks)")))
-      logger.info(paste0("Radius at start: peak of all tracks, ", fmtRadius(RADII[cand$peak]), "."))
-    } else {
-      logger.info("No clear peak in the variance of log(FPT) of all tracks: the radius has to be chosen by the user.")
+    # radius at start: "All tracks" uses the peak of the curve of all tracks; each track uses the peak of
+    # its own curve, or, without a real peak, the peak of all tracks; without any real peak there is no
+    # radius until the user chooses one
+    peakOf <- function(vars) {
+      cd <- findCandidates(vars)
+      if (!is.na(cd$peak) && !cd$atEdge) cd$peak else NA_integer_
     }
+    allPeak <- peakOf(b$curveAll)
+    rAll <- if (is.na(allPeak)) NULL else list(value = RADII[allPeak], idx = allPeak,
+                                               text = paste0(fmtRadius(RADII[allPeak]), " (Peak)"))
+    rTracks <- lapply(seq_along(trackRows), function(j) {
+      pk <- peakOf(b$curves[[j]])
+      if (!is.na(pk)) {
+        list(value = RADII[pk], idx = pk, text = paste0(fmtRadius(RADII[pk]), " (Peak)"))
+      } else if (!is.na(allPeak)) {
+        list(value = RADII[allPeak], idx = allPeak, text = paste0(fmtRadius(RADII[allPeak]), " (Peak of all tracks)"))
+      } else {
+        NULL
+      }
+    })
+    radii(c(list(rAll), rTracks))
+    logger.info(paste0("Radius at start: all tracks: ", if (is.null(rAll)) "none" else rAll$text, "; ",
+                       paste0(names(trackRows), ": ",
+                              vapply(rTracks, function(x) if (is.null(x)) "none" else x$text, character(1)),
+                              collapse = "; "), "."))
   }, once = TRUE)
 
   ## track selection: 0 = all tracks, otherwise the number of the track ##
@@ -358,123 +444,177 @@ shinyModule <- function(input, output, session, data) {
     if (i == 0) "all tracks" else paste("track", names(base()$trackRows)[i])
   }
 
-  ## FPT of all tracks at the radius in use ##
-  fptRes <- reactive({
-    b <- base()
-    ru <- radiusUse()
-    if (is.null(b) || is.null(ru)) return(NULL)
-    if (!is.na(ru$idx)) {
-      fptv <- b$fptAll[, ru$idx]
-    } else {
-      # radius entered by the user: calculate the FPT for this radius
-      fptv <- rep(NA_real_, nrow(data))
-      withProgress(message = "Calculating first passage times", value = 0, {
-        for (j in seq_along(b$lts)) {
-          if (!is.null(b$lts[[j]])) {
-            f <- adehabitatLT::fpt(b$lts[[j]], radii = ru$value, units = "days")
-            fptv[b$ltRows[[j]]] <- f[[1]][, 1]
-          }
-          incProgress(1 / length(b$lts))
-        }
-      })
-    }
-    list(fptv = fptv, radius = ru$value, text = ru$text)
-  })
+  ## radius of a selection: 0 = all tracks, otherwise track i ##
+  radiusOf <- function(i) {
+    rd <- radii()
+    if (is.null(rd)) NULL else rd[[i + 1]]
+  }
+  radiusSel <- function(i) {   # value in m, NA if none
+    ru <- radiusOf(i)
+    if (is.null(ru)) NA_real_ else ru$value
+  }
+  radiusLabel <- function(i) {  # e.g. "5.4 km (Peak)", NULL if none
+    ru <- radiusOf(i)
+    if (is.null(ru)) NULL else ru$text
+  }
 
-  ## segmentation of all tracks at the radius in use, automatically ##
-  segRes <- reactive({
-    f <- fptRes()
-    if (is.null(f)) return(NULL)
+  ## FPT and segmentation of track j at radius ru (cached by "track radius") ##
+  fptCache <- new.env()   # FPT for a radius entered by the user
+  segCache <- new.env()   # segmentations
+  # FPT of the rows of track j (b$trackRows[[j]]) at radius ru
+  fptOf <- function(j, ru) {
+    b <- base()
+    rows <- b$trackRows[[j]]
+    if (!is.na(ru$idx)) return(b$fptAll[rows, ru$idx])   # one of the 50 radii: calculated at start
+    v <- rep(NA_real_, length(rows))
+    if (is.null(b$lts[[j]])) return(v)
+    key <- paste(j, ru$value)
+    if (is.null(fptCache[[key]])) {
+      f <- adehabitatLT::fpt(b$lts[[j]], radii = ru$value, units = "days")
+      assign(key, f[[1]][, 1], envir = fptCache)
+    }
+    v[match(b$ltRows[[j]], rows)] <- fptCache[[key]]
+    v
+  }
+  # segmentations of the tracks js, each at its radius in rus (a list); a track is segmented only
+  # once per radius; returns one segmentation per track (rows = row numbers of the data, med = median
+  # FPT of each segment)
+  segsOf <- function(js, rus) {
     b <- base()
     tms <- mt_time(data)
     tids <- names(b$trackRows)
-    tracks <- vector("list", length(tids))
-    withProgress(message = "Segmenting first passage times", value = 0, {
-      for (j in seq_along(tids)) {
-        rows <- b$trackRows[[j]]
-        s <- segmentTrack(f$fptv[rows], tms[rows])
-        if (is.na(s$problem)) {
-          s$rows <- rows[s$rows]   # back to row numbers of the data
-        } else {
-          logger.warn(paste0("Track ", tids[j], " was not segmented: ", s$problem, "."))
+    keys <- vapply(seq_along(js), function(k) if (is.null(rus[[k]])) "" else paste(js[k], rus[[k]]$value), "")
+    todo <- which(keys != "" & !vapply(keys, function(x) x != "" && !is.null(segCache[[x]]), logical(1)))
+    if (length(todo) > 0) {
+      withProgress(message = "Segmenting first passage times", value = 0, {
+        for (k in todo) {
+          j <- js[k]
+          rows <- b$trackRows[[j]]
+          fv <- fptOf(j, rus[[k]])
+          s <- segmentTrack(fv, tms[rows])
+          if (is.na(s$problem)) {
+            s$med <- vapply(seq_len(s$nseg), function(i) 10^median(log10(fv[s$rows[s$begin[i]:s$end[i]]])), numeric(1))
+            s$rows <- rows[s$rows]   # back to row numbers of the data
+          } else {
+            logger.warn(paste0("Track ", tids[j], " was not segmented at radius ", fmtRadius(rus[[k]]$value), ": ",
+                               s$problem, "."))
+          }
+          assign(keys[k], s, envir = segCache)
+          incProgress(1 / length(todo), detail = tids[j])
         }
-        tracks[[j]] <- s
-        incProgress(1 / length(tids), detail = tids[j])
-      }
-    })
+      })
+    }
+    lapply(seq_along(js), function(k) if (keys[k] == "") list(problem = "no radius chosen") else segCache[[keys[k]]])
+  }
 
-    # one row per segment, as the tables of the book; one row with a note for a track that was not segmented
-    table <- do.call(rbind, lapply(seq_along(tids), function(j) {
-      s <- tracks[[j]]
-      if (!is.na(s$problem)) {
-        return(data.frame("Track" = tids[j], "Segment" = NA, "From (UTC)" = NA, "To (UTC)" = NA,
-                          "Median first passage time (days)" = NA, "Note" = paste("not segmented:", s$problem),
-                          check.names = FALSE))
+  ## the two analyses ##
+  # "All tracks": the data set as one unit. The FPT of every location is calculated at the radius of all
+  # tracks (each animal leaves its own circle); the FPT values of all tracks are then put together into
+  # one series sorted by time, which is segmented as one series: the segments are periods of the whole
+  # data set. Used for the views of "All tracks", the output data and the CSV downloads.
+  allSegCache <- new.env()   # segmentation of all tracks, by radius
+  allRes <- reactive({
+    b <- base()
+    req(b)
+    ru <- radiusOf(0)
+    if (is.null(ru)) return(NULL)
+    fptv <- rep(NA_real_, nrow(data))
+    for (j in seq_along(b$trackRows)) fptv[b$trackRows[[j]]] <- fptOf(j, ru)
+    key <- as.character(ru$value)
+    s <- allSegCache[[key]]
+    if (is.null(s)) {
+      withProgress(message = "Segmenting first passage times of all tracks", value = 0.5, {
+        s <- segmentTrack(fptv, mt_time(data))   # sorted by time; rows are row numbers of the data
+      })
+      if (is.na(s$problem)) {
+        s$med <- vapply(seq_len(s$nseg), function(i) 10^median(log10(fptv[s$rows[s$begin[i]:s$end[i]]])), numeric(1))
+        logger.info(paste0("All tracks segmented at radius ", fmtRadius(ru$value), ": ", s$nseg, " segments."))
+      } else {
+        logger.warn(paste0("All tracks were not segmented at radius ", fmtRadius(ru$value), ": ", s$problem, "."))
       }
-      do.call(rbind, lapply(seq_len(s$nseg), function(i) {
-        r <- s$rows[s$begin[i]:s$end[i]]
-        data.frame("Track" = tids[j], "Segment" = i,
-                   "From (UTC)" = formatTime(min(tms[r])), "To (UTC)" = formatTime(max(tms[r])),
-                   "Median first passage time (days)" = round(10^median(log10(f$fptv[r])), 1),
-                   "Note" = "", check.names = FALSE)
-      }))
-    }))
-
-    nok <- sum(vapply(tracks, function(s) is.na(s$problem), logical(1)))
-    logger.info(paste0("Segmented ", nok, " of ", length(tids), " track(s) at radius ", fmtRadius(f$radius), "."))
-    list(tracks = tracks, table = table, radius = f$radius)
+      assign(key, s, envir = allSegCache)
+    }
+    list(fptv = fptv, radius = ru$value, seg = s)
+  })
+  # each track at its own radius; used for the views of one track and the track table
+  ownSegs <- reactive({
+    b <- base()
+    req(b)
+    js <- seq_along(b$trackRows)
+    segsOf(js, lapply(js, radiusOf))
   })
 
-  # segment number of every location; NA where the location has no FPT or its track was not segmented
+  # segment number of every location (analysis "All tracks"); NA where the location has no FPT
+  # or the data set could not be segmented
   segColumn <- reactive({
-    sr <- segRes()
+    ar <- allRes()
     col <- rep(NA_integer_, nrow(data))
-    if (!is.null(sr)) for (s in sr$tracks) {
-      if (is.na(s$problem)) col[s$rows] <- findInterval(seq_along(s$rows), s$begin)
-    }
+    if (!is.null(ar) && is.na(ar$seg$problem)) col[ar$seg$rows] <- findInterval(seq_along(ar$seg$rows), ar$seg$begin)
     col
   })
 
-  ## track table, with "All tracks" as the last row ##
+  # table of the segments of one segmentation (one track, or all tracks as one data set), one row per
+  # segment as the tables of the book; one row with a note if it could not be segmented
+  segTable <- function(s, ru) {
+    tms <- mt_time(data)
+    rad <- if (is.null(ru)) NA else fmtRadius(ru$value)
+    if (!is.na(s$problem)) {
+      return(data.frame("Radius" = rad, "Segment" = NA, "From (UTC)" = NA, "To (UTC)" = NA,
+                        "Median first passage time (days)" = NA, "Note" = paste("not segmented:", s$problem),
+                        check.names = FALSE))
+    }
+    do.call(rbind, lapply(seq_len(s$nseg), function(i) {
+      r <- s$rows[s$begin[i]:s$end[i]]
+      data.frame("Radius" = rad, "Segment" = i,
+                 "From (UTC)" = formatTime(min(tms[r])), "To (UTC)" = formatTime(max(tms[r])),
+                 "Median first passage time (days)" = round(s$med[i], 1),
+                 "Note" = "", check.names = FALSE)
+    }))
+  }
+
+  ## track table, with "All tracks" as the last row: each row with its own radius and segments ##
   overview <- reactive({
     b <- base()
     req(b)
-    sr <- segRes()
+    os <- ownSegs()
+    ar <- allRes()
     tms <- mt_time(data)
     tids <- names(b$trackRows)
     ov <- do.call(rbind, lapply(seq_along(tids), function(j) {
       rows <- b$trackRows[[j]]
-      s <- if (is.null(sr)) NULL else sr$tracks[[j]]
+      s <- os[[j]]
       note <- if (!is.na(b$problems[j])) paste("not calculated:", b$problems[j])
-              else if (!is.null(s) && !is.na(s$problem)) paste("not segmented:", s$problem) else ""
+              else if (!is.na(s$problem)) paste("not segmented:", s$problem) else ""
       data.frame("Track" = tids[j],
                  "First timestamp (UTC)" = formatTime(min(tms[rows])),
                  "Last timestamp (UTC)" = formatTime(max(tms[rows])),
                  "Locations" = length(rows),
-                 "Segments" = if (!is.null(s) && is.na(s$problem)) s$nseg else NA,
+                 "Radius" = if (is.null(radiusLabel(j))) "none yet" else radiusLabel(j),
+                 "Segments" = if (is.na(s$problem)) s$nseg else NA,
                  "Note" = note,
                  check.names = FALSE)
     }))
+    sAll <- if (is.null(ar)) NULL else ar$seg
     rbind(ov, data.frame("Track" = "All tracks",
                          "First timestamp (UTC)" = formatTime(min(tms)),
                          "Last timestamp (UTC)" = formatTime(max(tms)),
                          "Locations" = nrow(data),
-                         "Segments" = if (all(is.na(ov$Segments))) NA else sum(ov$Segments, na.rm = TRUE),
-                         "Note" = "",
+                         "Radius" = if (is.null(radiusLabel(0))) "none yet" else radiusLabel(0),
+                         "Segments" = if (!is.null(sAll) && is.na(sAll$problem)) sAll$nseg else NA,
+                         "Note" = if (!is.null(sAll) && !is.na(sAll$problem)) paste("not segmented:", sAll$problem) else "",
                          check.names = FALSE))
   })
 
   output$track_table <- DT::renderDataTable({
     ov <- overview()
-    # keep the selection if it is still valid; no selection = all tracks
+    # keep the selection if it is still valid; otherwise (e.g. at start) the row "All tracks" is selected
     sel <- isolate(input$track_table_rows_selected)
-    if (!(length(sel) == 1 && sel >= 1 && sel <= nrow(ov))) sel <- NULL
-    DT::datatable(ov, rownames = FALSE,
-                  selection = list(mode = "single", selected = sel, target = "row"),
-                  options = list(dom = "t", paging = FALSE, ordering = FALSE, scrollY = 200, scrollCollapse = TRUE)) %>%
-      DT::formatStyle("Track", target = "row", fontWeight = DT::styleEqual("All tracks", "bold"))
+    if (!(length(sel) == 1 && sel >= 1 && sel <= nrow(ov))) sel <- nrow(ov)
+    dt <- DT::datatable(ov, rownames = FALSE,
+                        selection = list(mode = "single", selected = sel, target = "row"),
+                        options = list(dom = "t", paging = FALSE, ordering = FALSE, scrollY = 200, scrollCollapse = TRUE))
+    DT::formatStyle(dt, "Track", target = "row", fontWeight = DT::styleEqual("All tracks", "bold"))
   })
-
   ## Choose radius: variance curve and candidates of the selection ##
   curveSel <- reactive({
     b <- base()
@@ -484,32 +624,36 @@ shinyModule <- function(input, output, session, data) {
     c(findCandidates(vars), list(vars = vars, scope = trackName(i)))
   })
 
-  # candidate ticked by default: the radius in use if it is a candidate, otherwise the peak
-  candDefault <- reactive({
+  # the candidate that is the radius in use of the selection (ticked and marked "(in use)");
+  # empty if the radius in use is not one of the candidates shown
+  inUseTick <- reactive({
     cv <- curveSel()
-    ru <- radiusUse()
-    tab <- cv$table
-    if (!is.null(ru) && !is.na(ru$idx) && ru$idx %in% tab$idx) return(as.character(ru$idx))
-    if (nrow(tab) > 0 && tab$name[1] == "Peak") return(as.character(tab$idx[1]))
-    character()
+    r <- radiusSel(selectedIdx())
+    if (is.na(r)) return(character())
+    as.character(cv$table$idx[RADII[cv$table$idx] == r])
   })
 
   output$radius_ui <- renderUI({
     cv <- curveSel()
-    ru <- radiusUse()
+    i <- selectedIdx()
+    lab <- radiusLabel(i)
     tab <- cv$table
-    inUse <- if (is.null(ru)) {
-      p("Radius in use: none yet. Choose a radius below.", style = "color: #d9822b;")
-    } else {
-      p(strong("Radius in use: "), ru$text)
+    tick <- inUseTick()
+    # a line above the candidates only if the radius in use is not one of them
+    info <- if (is.null(lab)) {
+      p("No radius yet. Choose one below.", style = "color: #d9822b;")
+    } else if (length(tick) == 0) {
+      p(paste("In use:", lab), style = "color: #777777;")
     }
     noPeak <- cv$noVar || cv$atEdge
     tagList(
-      inUse,
+      info,
       if (nrow(tab) > 0) {
-        checkboxGroupInput(ns("cand"), label = paste0("Candidate radii (", cv$scope, ")"),
-                           choiceNames = tab$label, choiceValues = as.character(tab$idx),
-                           selected = isolate(candDefault()))
+        # the candidate in use is ticked and marked; ticking another one and clicking "Use this radius" changes it
+        checkboxGroupInput(ns("cand_radius"), label = paste0("Candidate radii (", cv$scope, ")"),
+                           choiceNames = ifelse(as.character(tab$idx) %in% tick, paste(tab$label, "(in use)"), tab$label),
+                           choiceValues = as.character(tab$idx),
+                           selected = tick)
       },
       if (noPeak) {
         tagList(
@@ -517,7 +661,7 @@ shinyModule <- function(input, output, session, data) {
             else if (nrow(tab) > 0) "No clear peak. Choose a candidate or enter a radius:"
             else "No clear peak. Enter a radius:",
             style = "color: #d9822b;"),
-          numericInput(ns("radius_custom"), "Radius (m)", value = NA, min = 1)
+          numericInput(ns("radius_entered"), "Radius (m)", value = NA, min = 1)
         )
       }
     )
@@ -525,30 +669,34 @@ shinyModule <- function(input, output, session, data) {
 
   # only one candidate can be ticked: a new tick removes the previous one
   prevTick <- reactiveVal(character())
-  observeEvent(candDefault(), prevTick(candDefault()))
-  observeEvent(input$cand, {
-    new <- input$cand
+  # the checkboxes are drawn again (with the radius in use ticked) when the selection or the radius changes
+  observeEvent(list(curveSel(), radii()), prevTick(inUseTick()))
+  observeEvent(input$cand_radius, {
+    new <- input$cand_radius
     if (length(new) > 1) {
       keep <- setdiff(new, prevTick())
       if (length(keep) != 1) keep <- new[length(new)]
-      updateCheckboxGroupInput(session, "cand", selected = keep)
+      updateCheckboxGroupInput(session, "cand_radius", selected = keep)
       prevTick(keep)
     } else {
       prevTick(new)
     }
   }, ignoreNULL = FALSE)
 
+  # "Use this radius": changes the radius of the selection only: of one track, or of "All tracks"
+  # (the data set as one unit; the radius of every track in the analysis of all tracks)
   observeEvent(input$use_radius, {
     cv <- curveSel()
-    tick <- input$cand
+    i <- selectedIdx()
+    tick <- input$cand_radius
     tick <- tick[tick %in% as.character(cv$table$idx)]
     if (length(tick) == 1) {
       j <- as.integer(tick)
       name <- cv$table$name[cv$table$idx == j]
-      radiusUse(list(value = RADII[j], idx = j, text = paste0(fmtRadius(RADII[j]), " (", name, ", ", cv$scope, ")")))
-    } else if ((cv$noVar || cv$atEdge) && isTRUE(is.finite(input$radius_custom) && input$radius_custom > 0)) {
-      r <- input$radius_custom
-      radiusUse(list(value = r, idx = NA_integer_, text = paste0(fmtRadius(r), " (entered)")))
+      ru <- list(value = RADII[j], idx = j, text = paste0(fmtRadius(RADII[j]), " (", name, ")"))
+    } else if ((cv$noVar || cv$atEdge) && isTRUE(is.finite(input$radius_entered) && input$radius_entered > 0)) {
+      r <- input$radius_entered
+      ru <- list(value = r, idx = NA_integer_, text = paste0(fmtRadius(r), " (entered)"))
     } else {
       msg <- if (cv$noVar || cv$atEdge) "Please tick a candidate radius or enter a radius larger than 0 m."
              else "Please tick a candidate radius."
@@ -556,8 +704,11 @@ shinyModule <- function(input, output, session, data) {
       logger.info(msg)
       return()
     }
+    rd <- radii()
+    rd[i + 1] <- list(ru)
+    radii(rd)
     radiusMsg(NULL)
-    logger.info(paste("Radius in use:", radiusUse()$text))
+    logger.info(paste0("Radius of ", cv$scope, ": ", ru$text, "."))
     # show the result: open the tab "FPT plot"
     updateTabsetPanel(session, "main_tabs", selected = "FPT plot")
   })
@@ -569,7 +720,7 @@ shinyModule <- function(input, output, session, data) {
   output$vlf_plot <- renderPlot({
     cv <- curveSel()
     validate(need(!cv$noVar, paste0("No variance of log(FPT) could be calculated for ", cv$scope, ".")))
-    ru <- radiusUse()
+    rSel <- radiusSel(selectedIdx())   # radius in use of the selection
     tab <- cv$table
     par(mar = c(5.1, 4.1, 6, 2.1))   # extra space at the top for the legend
     validate(need(plotFits(), "The plot area is too small. Please enlarge the window."))
@@ -579,135 +730,193 @@ shinyModule <- function(input, output, session, data) {
     axis(1, at = at, labels = fmtRadius(at))
     title(main = paste0(toupper(substr(cv$scope, 1, 1)), substring(cv$scope, 2)), line = 3.5)   # title above the legend
     usr <- par("usr")
+    # the radius in use first, so that the lines and names of the candidates are drawn on top of it
+    if (!is.na(rSel)) abline(v = rSel, col = "blue", lty = 2, lwd = 2)
     if (nrow(tab) > 0) {
       isPeak <- tab$name == "Peak"
       cols <- ifelse(isPeak, "red", "grey30")
       abline(v = RADII[tab$idx], col = cols, lwd = ifelse(isPeak, 2, 1))
       if (any(isPeak)) points(RADII[tab$idx[isPeak]], cv$vars[tab$idx[isPeak]], pch = 19, cex = 2, col = "red")
-      # name and value of each candidate, from the top down, to the right of its line
+      # name and value of each candidate, from the top down, to the right of its line (with some space,
+      # so that the name is not on the line or the point of the peak)
       text(x = RADII[tab$idx], y = usr[4] - 0.02 * diff(usr[3:4]), labels = tab$label,
-           srt = 90, adj = c(1, 1.3), col = cols, font = 2, cex = 1.1)
+           srt = 90, adj = c(1, 1.8), col = cols, font = 2, cex = 1.1)
     }
-    if (!is.null(ru)) abline(v = ru$value, col = "blue", lty = 2, lwd = 2)
     topLegend(legend = c("peak", "break", "radius in use"), col = c("red", "grey30", "blue"),
               lty = c(1, 1, 2), lwd = c(2, 1, 2), xlog = TRUE)
   }, execOnResize = TRUE)   # redraw on resize (e.g. moving to another monitor) instead of replaying
 
   ## FPT plot: FPT over time at the radius in use, as the figure "First passage time for each
   ## position at different scales" of "firstPassageTime" (grey points, black line, "Radius ... metres") ##
-  output$fpt <- renderPlot({
+  # data of the plot; used by the tab "FPT plot" and the download "FPT plot (PNG)"
+  fptPlotData <- reactive({
     b <- base()
     req(b)
-    f <- fptRes()
-    validate(need(!is.null(f), "Choose a radius first in the sidebar ('Choose radius')."))
     i <- selectedIdx()
+    ru <- radiusOf(i)
+    validate(need(!is.null(ru), paste0("Choose a radius for ", trackName(i), " first in the sidebar ('Choose radius').")))
     tids <- names(b$trackRows)
     tms <- mt_time(data)
     idxs <- if (i == 0) seq_along(tids) else i
-    # rows of each track in time order; locations without FPT stay in, so the line has gaps there (as in the book)
+    # FPT of the tracks shown at the radius of the selection
+    fptv <- rep(NA_real_, nrow(data))
+    for (j in idxs) fptv[b$trackRows[[j]]] <- fptOf(j, ru)
+    # rows of each track in time order: all tracks are drawn track by track, each in its own colour, at the
+    # radius of all tracks; locations without FPT stay in, so the line has gaps there (as in the book)
     rl <- lapply(idxs, function(j) {
       r <- b$trackRows[[j]]
       r[order(tms[r])]
     })
-    has <- vapply(rl, function(r) any(!is.na(f$fptv[r])), logical(1))
+    has <- vapply(rl, function(r) any(!is.na(fptv[r])), logical(1))
     validate(need(any(has), paste0("No first passage times could be calculated for ", trackName(i), ".")))
-    allr <- unlist(rl[has])
-    # one colour per track, the same as in the plot of all tracks and on the map; legend for several tracks
-    multi <- sum(has) > 1
-    cols <- trackColours(length(tids))[idxs]
-    nr <- if (multi) ceiling(sum(has) / 6) else 0
-    par(mar = c(5.1, 4.1, 3.5 + 1.6 * nr, 2.1))   # space at the top for the legend
-    validate(need(plotFits(), "The plot area is too small. Please enlarge the window."))
-    plot(tms[allr], f$fptv[allr], type = "n", main = "", xlab = "Time", ylab = "FPT (days)", bty = "n")
-    title(main = paste0("Radius ", format(round(f$radius), big.mark = ",", scientific = FALSE), " metres (",
-                        trackName(i), ")"), line = 1.6 * nr + 1.2)
-    for (k in which(has)) {
-      r <- rl[[k]]
-      points(tms[r], f$fptv[r], pch = 16, col = adjustcolor("grey", 0.1))
-      lines(tms[r], f$fptv[r], col = cols[k])
+    title <- paste0("Radius ", format(round(ru$value), big.mark = ",", scientific = FALSE), " metres (", trackName(i), ")")
+    # long gaps in the data: more than GAP_FACTOR times the median interval of the track and more than
+    # GAP_MIN_DAYS; the line across them is drawn in red, so that it does not look like real values
+    gaps <- lapply(rl, function(r) {
+      dt <- diff(as.numeric(tms[r]))
+      if (length(dt) == 0) return(integer())
+      thr <- max(GAP_FACTOR * median(dt[dt > 0]), GAP_MIN_DAYS * 86400)
+      which(dt > thr)   # gap between location g and g + 1
+    })
+    list(f = list(fptv = fptv), tms = tms, rl = rl, has = has, gaps = gaps, labels = tids[idxs], title = title,
+         # one colour per track, the same for one track and for all tracks
+         cols = trackColours(length(tids))[idxs], scope = trackName(i))
+  })
+
+  # legend entries of the FPT plot: the tracks (if several) and the data gaps (if any)
+  fptLegend <- function(d) {
+    multi <- sum(d$has) > 1
+    anyGap <- any(vapply(seq_along(d$rl), function(k) {
+      g <- d$gaps[[k]]
+      v <- d$f$fptv[d$rl[[k]]]
+      d$has[k] && any(!is.na(v[g]) & !is.na(v[g + 1]))
+    }, logical(1)))
+    list(legend = c(if (multi) d$labels[d$has], if (anyGap) "long gap in the data"),
+         col = c(if (multi) d$cols[d$has], if (anyGap) "red"),
+         lwd = c(if (multi) rep(2, sum(d$has)), if (anyGap) 2))
+  }
+
+  # margins of the FPT plot, with space at the top for the legend; returns the number of legend rows
+  fptPlotMar <- function(d) {
+    n <- length(fptLegend(d)$legend)
+    nr <- if (n > 0) ceiling(n / 6) else 0
+    par(mar = c(5.1, 4.1, 3.5 + 1.6 * nr, 2.1))
+    nr
+  }
+
+  drawFptPlot <- function(d, nr) {
+    allr <- unlist(d$rl[d$has])
+    plot(d$tms[allr], d$f$fptv[allr], type = "n", main = "", xlab = "Time", ylab = "FPT (days)", bty = "n")
+    title(main = d$title, line = 1.6 * nr + 1.2)
+    for (k in which(d$has)) {
+      r <- d$rl[[k]]
+      t <- d$tms[r]
+      v <- d$f$fptv[r]
+      g <- d$gaps[[k]]
+      points(t, v, pch = 16, col = adjustcolor("grey", 0.1))
+      # the line of the track, interrupted at the long gaps (an NA after location g breaks the line) ...
+      brk <- rep(seq_along(v), times = ifelse(seq_along(v) %in% g, 2, 1))
+      y <- v[brk]
+      y[duplicated(brk)] <- NA
+      lines(t[brk], y, col = d$cols[k])
+      # ... and the long gaps in red
+      if (length(g) > 0) segments(t[g], v[g], t[g + 1], v[g + 1], col = "red", lwd = 2)
     }
-    if (multi) topLegend(legend = tids[idxs][has], col = cols[has], lty = 1, lwd = 2)
+    leg <- fptLegend(d)
+    if (length(leg$legend) > 0) topLegend(legend = leg$legend, col = leg$col, lty = 1, lwd = leg$lwd)
+  }
+
+  output$fpt <- renderPlot({
+    d <- fptPlotData()
+    nr <- fptPlotMar(d)
+    validate(need(plotFits(), "The plot area is too small. Please enlarge the window."))
+    drawFptPlot(d, nr)
   }, execOnResize = TRUE)   # redraw on resize (e.g. moving to another monitor) instead of replaying
 
-  ## Map: track lines and points of the selection ##
-  mapLayers <- reactive({
+  ## Segments: maps, Lavielle criterion and table ##
+  # the segmentation shown: one track at its own radius (i > 0), or all tracks as one data set at the
+  # radius of all tracks (i = 0); list(s, ru) or NULL if there is no radius
+  segView <- reactive({
     b <- base()
     req(b)
     i <- selectedIdx()
-    tids <- names(b$trackRows)
-    idxs <- if (i == 0) seq_along(tids) else i
-    idxs <- idxs[lengths(b$sortedRows[idxs]) > 0]
-    validate(need(length(idxs) > 0, paste0("There are no locations to show for ", trackName(i), ".")))
-    f <- fptRes()
-    cols <- trackColours(length(tids))
-    allr <- unlist(b$sortedRows[idxs])
-    bounds <- range(co[allr, 1]); bounds <- c(bounds[1], range(co[allr, 2])[1], bounds[2], range(co[allr, 2])[2])
-
-    outl <- leaflet() %>% fitBounds(bounds[1], bounds[2], bounds[3], bounds[4])
-    for (j in idxs) {
-      r <- b$sortedRows[[j]]
-      fv <- if (is.null(f)) rep(NA_real_, length(r)) else f$fptv[r]
-      popup <- sprintf("<b>Track:</b> %s<br><b>Time (UTC):</b> %s<br><b>FPT:</b> %s",
-                       tids[j], formatTime(mt_time(data)[r]),
-                       ifelse(is.na(fv), "not calculated", paste(round(fv, 2), "days")))
-      outl <- outl %>%
-        addPolylines(lng = co[r, 1], lat = co[r, 2], color = cols[j], weight = 2, group = "lines") %>%
-        addCircles(lng = co[r, 1], lat = co[r, 2], popup = popup, color = cols[j],
-                   fillOpacity = 0.3, opacity = 0.6, group = "points")
+    if (i == 0) {
+      ar <- allRes()
+      if (is.null(ar)) NULL else list(s = ar$seg, ru = radiusOf(0))
+    } else {
+      if (is.null(radiusOf(i))) NULL else list(s = ownSegs()[[i]], ru = radiusOf(i))
     }
-    outl %>%
-      addLegend(position = "topright", colors = cols[idxs], labels = tids[idxs], opacity = 0.7,
-                title = if (i == 0) "tracks" else "track") %>%
-      addScaleBar(position = "bottomleft",
-                  options = scaleBarOptions(maxWidth = 100, metric = TRUE, imperial = FALSE, updateWhenIdle = TRUE))
   })
 
-  output$leafmap <- renderLeaflet({
-    addBaseMaps(mapLayers(), c("lines", "points"))
-  })
-
-  ## Segments: one map per segment, Lavielle criterion and table ##
-  # segment maps of one track as a PNG file: 1200 px wide, 400 px per row of maps
-  # (used for the tab "Segments" and for the download "Segment maps (PNG)")
-  writeSegMaps <- function(file, s, trackRows) {
+  # segment maps of the selection as a PNG file: 1200 px wide, 400 px per row of maps (used for the tab
+  # "Segments" and for the download "Segment maps (PNG)"); NULL if there are no segments to draw
+  writeSegMaps <- function(file, sv, i) {
+    b <- base()
+    s <- sv$s
+    if (!is.na(s$problem)) return(NULL)
     png(file, width = 1200, height = 400 * ceiling(s$nseg / min(s$nseg, 3)))
     on.exit(dev.off())
-    drawSegMaps(s, trackRows, co, mt_time(data), land)
+    if (i > 0) {
+      drawSegMaps(s, b$sortedRows[[i]], co, mt_time(data), land)
+    } else {
+      # all tracks as one data set: track of every row, so that a segment is drawn track by track
+      trackOf <- rep(NA_integer_, nrow(data))
+      for (j in seq_along(b$trackRows)) trackOf[b$trackRows[[j]]] <- j
+      drawSegMapsAll(s, trackOf, co, mt_time(data), land)
+    }
+    file
   }
-
-  # segmentation of the selected track; NULL for all tracks or before a radius is chosen
-  segSel <- reactive({
-    sr <- segRes()
-    i <- selectedIdx()
-    if (is.null(sr) || i == 0) NULL else sr$tracks[[i]]
-  })
 
   # the segment maps are drawn once into a PNG of fixed size and shown scaled to the width of the tab,
   # so they do not depend on the window size: a download, resizing the window or moving it to another
-  # monitor does not redraw them; the PNG of each track and radius is kept (segMapFiles), so the maps
-  # of a track are shown at once when it is selected again; the files are deleted when the session ends
+  # monitor does not redraw them; the PNG of each selection and radius is kept (segMapFiles), so the maps
+  # are shown at once when the selection is chosen again; the files are deleted when the session ends
   segMapFiles <- new.env()
   session$onSessionEnded(function() unlink(unlist(mget(ls(segMapFiles), envir = segMapFiles))))
 
   output$seg_maps <- renderImage({
-    validate(need(!is.null(segRes()), "Choose a radius first in the sidebar ('Choose radius')."))
     i <- selectedIdx()
-    validate(need(i != 0, "Select a track in the table to see its segment maps."))
-    s <- segSel()
-    validate(need(is.na(s$problem), paste0("Track ", names(base()$trackRows)[i], " was not segmented: ", s$problem, ".")))
-    key <- paste(i, segRes()$radius)
+    sv <- segView()
+    validate(need(!is.null(sv), paste0("Choose a radius for ", trackName(i), " first in the sidebar ('Choose radius').")))
+    validate(need(is.na(sv$s$problem), paste0(if (i == 0) "All tracks were" else paste("Track", names(base()$trackRows)[i], "was"),
+                                              " not segmented: ", sv$s$problem, ".")))
+    key <- paste(i, radiusSel(i))
     file <- segMapFiles[[key]]
     if (is.null(file) || !file.exists(file)) {
-      file <- tempfile(fileext = ".png")
-      writeSegMaps(file, s, base()$sortedRows[[i]])
+      file <- writeSegMaps(tempfile(fileext = ".png"), sv, i)
       assign(key, file, envir = segMapFiles)
     }
     list(src = file, contentType = "image/png", width = "100%", alt = "Segment maps")
   }, deleteFile = FALSE)
 
+  # name of the selection and radius above the maps and above the table
+  segRadiusText <- function(i) {
+    r <- radiusSel(i)
+    if (is.na(r)) "" else paste0(", radius ", fmtRadius(r))
+  }
+
+  output$seg_maps_title <- renderUI({
+    b <- base()
+    req(b)
+    i <- selectedIdx()
+    h4(paste0(if (i == 0) "All tracks" else paste("Track", names(b$trackRows)[i]), segRadiusText(i)),
+       style = "font-weight: bold;")
+  })
+
+  output$seg_table_title <- renderUI({
+    b <- base()
+    req(b, segView())
+    i <- selectedIdx()
+    h4(paste0(if (i == 0) "Segments of all tracks" else paste("Segments of track", names(b$trackRows)[i]),
+              segRadiusText(i)),
+       style = "font-weight: bold; margin-top: 1.5em;")
+  })
+
   output$seg_criterion <- renderUI({
-    s <- segSel()
-    req(s, is.na(s$problem))
+    sv <- segView()
+    req(sv)
+    s <- sv$s
+    req(is.na(s$problem))
     d <- s$criterion
     Dtxt <- lapply(seq_len(nrow(d)), function(k) {
       txt <- paste0(d$K[k], ": ", round(d$D[k], 2))
@@ -720,66 +929,63 @@ shinyModule <- function(input, output, session, data) {
   })
 
   output$seg_table <- DT::renderDataTable({
-    sr <- segRes()
-    req(sr)
-    i <- selectedIdx()
-    tab <- if (i == 0) sr$table else sr$table[sr$table$Track == names(base()$trackRows)[i], -1, drop = FALSE]
-    DT::datatable(tab, rownames = FALSE, selection = "none",
+    sv <- segView()
+    req(sv)
+    DT::datatable(segTable(sv$s, sv$ru), rownames = FALSE, selection = "none",
                   options = list(dom = "t", paging = FALSE, ordering = FALSE))
   })
 
   ## downloads ##
-  output$saveMap <- downloadHandler(
-    filename = "FPT_LeafletMap.html",
+  # part of the file name: the track name (i > 0) or "all_tracks" (i = 0), and the radius in use of the
+  # selection (e.g. "X742_1.5km"), so that files of different selections and radii are not mixed up;
+  # characters not allowed in file names are replaced by "_"
+  fileTag <- function(i, withRadius = TRUE) {
+    tag <- if (i == 0) "all_tracks" else gsub("[^A-Za-z0-9._-]", "_", names(base()$trackRows)[i])
+    r <- radiusSel(i)
+    if (withRadius && !is.na(r)) tag <- paste0(tag, "_", gsub(" ", "", fmtRadius(r)))
+    tag
+  }
+  # the FPT plot as shown in the tab "FPT plot" (selected track or all tracks, radius in use)
+  output$saveFptPlot <- downloadHandler(
+    filename = function() paste0("FPT_plot_", fileTag(selectedIdx()), ".png"),
     content = function(file) {
-      shinybusy::show_modal_spinner(text = "Preparing map ...")
-      on.exit(shinybusy::remove_modal_spinner())
-      htmlwidgets::saveWidget(widget = addBaseMaps(mapLayers(), c("lines", "points"), osm = FALSE), file = file)
-    }
-  )
-
-  output$saveMapPng <- downloadHandler(
-    filename = "FPT_Map.png",
-    content = function(file) {
-      shinybusy::show_modal_spinner(text = "Preparing PNG ...")
-      on.exit(shinybusy::remove_modal_spinner(), add = TRUE)
-      # as in Leaflet Mapper: save the map in the working directory, where the browser
-      # used by webshot2 can open it; OpenStreetMap tiles are blocked from a local file
-      # session$token in the name, so two users never write or delete each other's file
-      html_file <- paste0("FPT_map_export_", session$token, ".html")
-      on.exit(unlink(c(html_file, sub("\\.html$", "_files", html_file)), recursive = TRUE), add = TRUE)
-      htmlwidgets::saveWidget(widget = addBaseMaps(mapLayers(), c("lines", "points"), osm = FALSE),
-                              file = html_file, selfcontained = TRUE)
-      Sys.sleep(2)
-      webshot2::webshot(url = html_file, file = file, vwidth = 1000, vheight = 800, delay = 2)
-    }
-  )
-
-  output$saveSegMaps <- downloadHandler(
-    filename = "FPT_segment_maps.png",
-    content = function(file) {
-      s <- segSel()
-      i <- selectedIdx()
-      if (!is.null(s) && is.na(s$problem)) {
-        writeSegMaps(file, s, base()$sortedRows[[i]])   # the same picture as in the tab "Segments"
-      } else {
-        png(file, width = 1200, height = 300)
-        on.exit(dev.off())
+      d <- tryCatch(fptPlotData(), error = function(e) conditionMessage(e))
+      png(file, width = 1200, height = 700)
+      on.exit(dev.off())
+      if (is.character(d)) {
         plot.new()
-        text(0.5, 0.5, if (i == 0) "Select a track in the table to save its segment maps."
-                       else "This track has no segments.", cex = 1.5)
+        text(0.5, 0.5, d, cex = 1.5)   # e.g. "Choose a radius first ..."
+      } else {
+        nr <- fptPlotMar(d)   # margins first, before the plot is drawn
+        drawFptPlot(d, nr)
       }
     }
   )
 
+  # the segment maps as shown in the tab "Segments"
+  output$saveSegMaps <- downloadHandler(
+    filename = function() paste0("FPT_segment_maps_", fileTag(selectedIdx()), ".png"),
+    content = function(file) {
+      sv <- segView()
+      if (is.null(sv) || is.null(writeSegMaps(file, sv, selectedIdx()))) {
+        png(file, width = 1200, height = 300)
+        on.exit(dev.off())
+        plot.new()
+        text(0.5, 0.5, "There are no segments to save.", cex = 1.5)
+      }
+    }
+  )
+
+  # the CSV downloads and the output data refer to "All tracks": every track at the radius of all tracks
   output$saveCsv <- downloadHandler(
-    filename = "FPT_values.csv",
+    filename = function() paste0("FPT_values_", fileTag(0), ".csv"),
     content = function(file) {
       shinybusy::show_modal_spinner(text = "Preparing table ...")
       on.exit(shinybusy::remove_modal_spinner())
-      f <- fptRes()
-      if (is.null(f)) {
-        write.csv(data.frame(Note = "No radius in use: choose a radius in the sidebar first."), file, row.names = FALSE)
+      ar <- allRes()
+      if (is.null(ar)) {
+        write.csv(data.frame(Note = "No radius for all tracks: choose one in the sidebar first ('All tracks' selected)."),
+                  file, row.names = FALSE)
         return(invisible())
       }
       d <- data
@@ -787,9 +993,9 @@ shinyModule <- function(input, output, session, data) {
                         formatTime(mt_time(d)),
                         "location_long" = co[, 1],
                         "location_lat" = co[, 2],
-                        "fpt_value" = f$fptv,
+                        "fpt_value" = ar$fptv,
                         "fpt_unit" = "days",
-                        "radius_m" = f$radius,
+                        "radius_m" = round(ar$radius),   # whole metres
                         "fpt_segment" = segColumn(),
                         check.names = FALSE)
       names(out)[1:2] <- c(mt_track_id_column(d), paste0(mt_time_column(d), "_UTC"))
@@ -797,26 +1003,28 @@ shinyModule <- function(input, output, session, data) {
     }
   )
 
+  # the track table: each track with its own radius and segments, "All tracks" with the radius of all tracks
   output$saveSummary <- downloadHandler(
-    filename = "FPT_track_summary.csv",
+    filename = function() paste0("FPT_track_summary_", fileTag(0, withRadius = FALSE), ".csv"),
     content = function(file) {
       out <- overview()
-      f <- fptRes()
-      out$radius_m <- if (is.null(f)) NA else f$radius
+      n <- length(base()$trackRows)
+      out$radius_m <- round(c(vapply(seq_len(n), radiusSel, numeric(1)), radiusSel(0)))   # whole metres
       write.csv(out, file, row.names = FALSE)
     }
   )
 
   output$saveSegments <- downloadHandler(
-    filename = "FPT_segments.csv",
+    filename = function() paste0("FPT_segments_", fileTag(0), ".csv"),
     content = function(file) {
-      sr <- segRes()
-      if (is.null(sr)) {
-        write.csv(data.frame(Note = "No segments: choose a radius in the sidebar first."), file, row.names = FALSE)
+      ar <- allRes()
+      if (is.null(ar)) {
+        write.csv(data.frame(Note = "No radius for all tracks: choose one in the sidebar first ('All tracks' selected)."),
+                  file, row.names = FALSE)
         return(invisible())
       }
-      out <- sr$table
-      out$radius_m <- sr$radius
+      out <- segTable(ar$seg, radiusOf(0))   # segments of all tracks as one data set
+      out$radius_m <- round(ar$radius)   # whole metres
       out$min_segment_days <- MIN_SEG_DAYS
       write.csv(out, file, row.names = FALSE)
     }
@@ -825,17 +1033,18 @@ shinyModule <- function(input, output, session, data) {
   # columns of the input data that are replaced; each is reported once in the log
   overwriteWarned <- character()
 
-  # data must be returned. Either the unmodified input data, or the modified data by the app
+  # data must be returned. Either the unmodified input data, or the modified data by the app;
+  # the columns refer to "All tracks": every track at the radius of all tracks
   reactive({
-    f <- fptRes()
+    ar <- allRes()
 
-    if (is.null(f)) {
+    if (is.null(ar)) {
       return(data)
     }
 
     # one checkbox per column ("Add columns to the return data"); they take effect immediately
     out <- data
-    if (isTRUE(input$add_fpt_value)) out$fpt_value <- f$fptv
+    if (isTRUE(input$add_fpt_value)) out$fpt_value <- ar$fptv
     if (isTRUE(input$add_fpt_segment)) out$fpt_segment <- segColumn()
 
     replaced <- setdiff(intersect(c("fpt_value", "fpt_segment"), names(out)), overwriteWarned)
